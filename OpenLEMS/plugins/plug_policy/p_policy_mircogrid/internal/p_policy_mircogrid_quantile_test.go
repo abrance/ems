@@ -23,8 +23,8 @@ func TestPickQuantileFallsBackToPoint(t *testing.T) {
 	point := []float64{100, 110}
 
 	for name, item := range map[string]*s_forecast.SForecastItem{
-		"无分位":  {Point: point},
-		"分位为空": {Point: point, Quantiles: map[string][]float64{demandQuantileKey: {}}},
+		"无分位":   {Point: point},
+		"分位为空":  {Point: point, Quantiles: map[string][]float64{demandQuantileKey: {}}},
 		"仅其他分位": {Point: point, Quantiles: map[string][]float64{"0.5": {1, 2}}},
 	} {
 		got := pickQuantile(item, demandQuantileKey)

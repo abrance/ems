@@ -236,8 +236,8 @@ func realData2026_09(t *testing.T) (points []SBacktestPoint, forecast [][]float6
 
 // batteryCase 电池配置档位（按需量目标的倍数表达，避免硬编码绝对容量）。
 type batteryCase struct {
-	name    string
-	power   float64 // 额定功率 / 需量目标
+	name     string
+	power    float64 // 额定功率 / 需量目标
 	capacity float64 // 额定容量 / 需量目标
 }
 
