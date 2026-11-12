@@ -2,6 +2,7 @@ package internal
 
 import (
 	"math"
+	"strings"
 
 	"common/c_enum"
 	"s_effect"
@@ -53,6 +54,15 @@ type SBacktestResult struct {
 	Savings     s_effect.SSavings
 	FinalSocPct float64
 	EssPowerKW  []float64 // 与输入点一一对应，正=充 负=放
+
+	// 需量控制验收指标（DemandTarget <= 0 时均为 0）
+	// OverLimitPoints 动作生效后关口功率超过目标的采样点数。
+	OverLimitPoints int
+	// ShaveTriggers 因需量原因主动放电的次数（降充/停充不计）。
+	ShaveTriggers int
+	// ForecastMiss 预测已看到峰值超目标、但该点仍未放电的次数。
+	// 纯实时算法无预测可见，恒为 0。
+	ForecastMiss int
 }
 
 // idleDecider 不做任何动作的基线算法。
@@ -96,6 +106,7 @@ func simulate(points []SBacktestPoint, cfg SBacktestConfig, algo IDecisionMaker)
 	soc := clampPct(bat.Soc0Ratio*100, bat)
 	essPowers := make([]float64, 0, len(points))
 	intervals := make([]s_effect.SInterval, 0, len(points))
+	var overLimit, shaveTriggers, forecastMiss int
 
 	for i := range points {
 		pt := points[i]
@@ -118,25 +129,59 @@ func simulate(points []SBacktestPoint, cfg SBacktestConfig, algo IDecisionMaker)
 		}
 		decision := algo.Decide(in)
 
+		if cfg.DemandTarget > 0 {
+			if isDemandShave(decision) {
+				shaveTriggers++
+			} else if peakOf(in.ForecastedGridPower) > cfg.DemandTarget {
+				forecastMiss++
+			}
+		}
+
 		power := float64(decision.TargetPower(bat.RatedPowerKW))
 		power = limitBySoc(power, soc, bat, dt)
 		soc = applySoc(soc, power, bat, dt)
 
 		essPowers = append(essPowers, power)
+		gridPower := pt.LoadKW + power
+		if cfg.DemandTarget > 0 && gridPower > cfg.DemandTarget+backtestDemandEps {
+			overLimit++
+		}
 		intervals = append(intervals, s_effect.SInterval{
 			Timestamp: pt.Timestamp,
-			GridPower: pt.LoadKW + power,
+			GridPower: gridPower,
 			EssPower:  power,
 			Price:     pt.Price,
 		})
 	}
 
 	return SBacktestResult{
-		Algorithm:   algo.Name(),
-		Savings:     s_effect.ComputeSavings(intervals, s_effect.SSavingsConfig{DemandPrice: cfg.DemandPrice}),
-		FinalSocPct: soc,
-		EssPowerKW:  essPowers,
+		Algorithm:       algo.Name(),
+		Savings:         s_effect.ComputeSavings(intervals, s_effect.SSavingsConfig{DemandPrice: cfg.DemandPrice}),
+		FinalSocPct:     soc,
+		EssPowerKW:      essPowers,
+		OverLimitPoints: overLimit,
+		ShaveTriggers:   shaveTriggers,
+		ForecastMiss:    forecastMiss,
 	}
+}
+
+// backtestDemandEps 超限判定的浮点容差（kW）。
+const backtestDemandEps = 0.5
+
+// isDemandShave 决策是否为「因需量原因主动放电」。
+func isDemandShave(d SDecision) bool {
+	return d.Action == EActionDischarge && strings.Contains(d.Reason, "需量")
+}
+
+// peakOf 取序列最大值；空序列返回 0。
+func peakOf(values []float64) float64 {
+	var peak float64
+	for _, v := range values {
+		if v > peak {
+			peak = v
+		}
+	}
+	return peak
 }
 
 // backtestForecast 返回第 i 点决策时可见的未来关口功率预测（与主链路同 horizon）。

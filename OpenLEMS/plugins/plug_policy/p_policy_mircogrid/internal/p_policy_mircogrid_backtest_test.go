@@ -227,6 +227,48 @@ func TestBacktestForecastUsesProvidedSeries(t *testing.T) {
 	}
 }
 
+// 三项验收指标的计数口径：超限、削峰触发、预测漏报。
+func TestBacktestDemandMetrics(t *testing.T) {
+	bat := cleanBattery()
+	bat.Soc0Ratio = 0.5
+	points := makeRampDay(96)
+	cfg := SBacktestConfig{Battery: bat, DemandTarget: 80, DemandPrice: 40, ForecastHorizon: 4}
+	results := BacktestAlgorithms(points, cfg)
+
+	// idle 不动作：峰值 100 > 80，超限 4 点
+	if results[0].OverLimitPoints != 4 {
+		t.Errorf("idle 超限点数 = %d, want 4", results[0].OverLimitPoints)
+	}
+	if results[0].ShaveTriggers != 0 || results[0].ForecastMiss != 0 {
+		t.Errorf("idle 不应有削峰/漏报，got %d/%d", results[0].ShaveTriggers, results[0].ForecastMiss)
+	}
+
+	// 纯实时算法无预测可见，漏报恒为 0
+	if results[2].ForecastMiss != 0 {
+		t.Errorf("纯实时算法 ForecastMiss = %d, want 0", results[2].ForecastMiss)
+	}
+	// 预测型：提前削峰后超限不得多于纯实时
+	if results[3].OverLimitPoints > results[2].OverLimitPoints {
+		t.Errorf("预测型超限 %d 多于纯实时 %d", results[3].OverLimitPoints, results[2].OverLimitPoints)
+	}
+}
+
+// 预测看到峰值但 SOC 已到下限、无法放电时，计为漏报。
+func TestBacktestForecastMissCounted(t *testing.T) {
+	bat := cleanBattery()
+	bat.Soc0Ratio = 0.10 // 起始即下限，任何放电都被拦住
+	results := BacktestAlgorithms(makeRampDay(96), SBacktestConfig{
+		Battery: bat, DemandTarget: 80, DemandPrice: 40, ForecastHorizon: 4,
+	})
+	forecast := results[3]
+	if forecast.ForecastMiss == 0 {
+		t.Errorf("SOC 到下限时应计入漏报，got 0")
+	}
+	if forecast.ShaveTriggers != 0 {
+		t.Errorf("SOC 到下限时不应有削峰触发，got %d", forecast.ShaveTriggers)
+	}
+}
+
 func TestBacktestSampleHoursMatchesSEffect(t *testing.T) {
 	points := makeTouDay(4)
 	// 相邻差为 0.25h；末点沿用前一间隔
