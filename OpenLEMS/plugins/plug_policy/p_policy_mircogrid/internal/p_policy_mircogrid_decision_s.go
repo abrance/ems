@@ -116,6 +116,13 @@ func (r *STouRule) Decide(in SDecisionInput) SDecision {
 	}
 }
 
+// IForecastAware 声明决策器要消费「未来关口功率预测」。
+// 回测据此决定是否填 SDecisionInput.ForecastedGridPower，
+// 使「纯实时响应」与「含提前削峰」两条路径能在同一窗口对比。
+type IForecastAware interface {
+	UsesForecast() bool
+}
+
 // SDemandLimitRule 需量限制决策器。
 // 包装一个基础决策器（如峰谷套利），在关口功率逼近/超过需量目标时：
 //   - 限制充电功率，避免把关口推过目标；
@@ -124,12 +131,24 @@ func (r *STouRule) Decide(in SDecisionInput) SDecision {
 // 组合式设计：Base 可为任意 IDecisionMaker，便于后续叠加更多约束。
 type SDemandLimitRule struct {
 	Base IDecisionMaker
+	// Forecast 为 true 时消费 ForecastedGridPower 提前削峰；
+	// false 则只看当前关口功率（纯实时响应，作为对照）。
+	Forecast bool
 }
 
 var _ IDecisionMaker = (*SDemandLimitRule)(nil)
+var _ IForecastAware = (*SDemandLimitRule)(nil)
+
+// UsesForecast 是否消费预测序列。
+func (r *SDemandLimitRule) UsesForecast() bool { return r.Forecast }
 
 // Name 算法标识（在基础算法名后叠加约束层标记）。
-func (r *SDemandLimitRule) Name() string { return r.Base.Name() + "+demand" }
+func (r *SDemandLimitRule) Name() string {
+	if r.Forecast {
+		return r.Base.Name() + "+demand+forecast"
+	}
+	return r.Base.Name() + "+demand"
+}
 
 // Decide 在基础决策之上叠加需量约束。
 func (r *SDemandLimitRule) Decide(in SDecisionInput) SDecision {
