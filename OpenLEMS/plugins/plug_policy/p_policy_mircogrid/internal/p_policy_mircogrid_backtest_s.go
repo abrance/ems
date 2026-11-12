@@ -28,6 +28,14 @@ type SBacktestConfig struct {
 	Battery      SBacktestBattery
 	DemandTarget float64 // 需量目标 kW，<=0 时不对比需量算法
 	DemandPrice  float64 // 需量电价 元/kW
+
+	// ForecastHorizon 提前削峰看的未来点数（15 分钟/点）。
+	// <=0 时不追加 tou+demand+forecast 对照算法，现有算法行为不变。
+	ForecastHorizon int
+	// Forecast 第 i 点决策时可见的未来关口功率预测（kW）。
+	// 为 nil 时退化为「完美预测」：直接取后续真实自然负荷。
+	// 非 nil 时按 Forecast[i] 取值，长度不足则其后按 nil 处理（只看实时）。
+	Forecast [][]float64
 }
 
 // SBacktestPoint 历史采样点。
@@ -57,12 +65,16 @@ func (idleDecider) Decide(SDecisionInput) SDecision {
 func (idleDecider) Name() string { return "idle" }
 
 // BacktestAlgorithms 在历史负荷/电价序列上回测内置算法，返回逐算法效果对比。
-// 第一个结果固定为 idle 基线；demandTarget > 0 时追加需量算法。
+// 第一个结果固定为 idle 基线；demandTarget > 0 时追加需量算法；
+// demandTarget > 0 且 ForecastHorizon > 0 时再追加预测型需量算法。
 func BacktestAlgorithms(points []SBacktestPoint, cfg SBacktestConfig) []SBacktestResult {
 	base := &STouRule{ChargeRatio: 1, DischargeRatio: 1}
 	algos := []IDecisionMaker{idleDecider{}, base}
 	if cfg.DemandTarget > 0 {
 		algos = append(algos, &SDemandLimitRule{Base: base})
+		if cfg.ForecastHorizon > 0 {
+			algos = append(algos, &SDemandLimitRule{Base: base, Forecast: true})
+		}
 	}
 
 	results := make([]SBacktestResult, 0, len(algos))
@@ -90,7 +102,7 @@ func simulate(points []SBacktestPoint, cfg SBacktestConfig, algo IDecisionMaker)
 		dt := backtestSampleHours(points, i)
 
 		// 决策：以自然负荷为输入（不含储能自身出力）
-		decision := algo.Decide(SDecisionInput{
+		in := SDecisionInput{
 			PriceType:    pt.PriceType,
 			Price:        pt.Price,
 			Soc:          soc,
@@ -99,7 +111,12 @@ func simulate(points []SBacktestPoint, cfg SBacktestConfig, algo IDecisionMaker)
 			GridPower:    pt.LoadKW,
 			DemandTarget: cfg.DemandTarget,
 			RatedPowerKW: bat.RatedPowerKW,
-		})
+		}
+		// 只有声明消费预测的决策器才拿到序列，保证对照路径与线上 newDecider 一致。
+		if fa, ok := algo.(IForecastAware); ok && fa.UsesForecast() {
+			in.ForecastedGridPower = backtestForecast(points, cfg, i)
+		}
+		decision := algo.Decide(in)
 
 		power := float64(decision.TargetPower(bat.RatedPowerKW))
 		power = limitBySoc(power, soc, bat, dt)
@@ -120,6 +137,36 @@ func simulate(points []SBacktestPoint, cfg SBacktestConfig, algo IDecisionMaker)
 		FinalSocPct: soc,
 		EssPowerKW:  essPowers,
 	}
+}
+
+// backtestForecast 返回第 i 点决策时可见的未来关口功率预测（与主链路同 horizon）。
+// 优先用 cfg.Forecast[i]；未提供时退化为完美预测（后续真实自然负荷），
+// 作为「预测准确时能拿到多少收益」的上界。
+func backtestForecast(points []SBacktestPoint, cfg SBacktestConfig, i int) []float64 {
+	h := cfg.ForecastHorizon
+	if h <= 0 {
+		return nil
+	}
+	if cfg.Forecast != nil {
+		if i >= len(cfg.Forecast) || len(cfg.Forecast[i]) == 0 {
+			return nil
+		}
+		return cfg.Forecast[i]
+	}
+
+	n := len(points)
+	if i+1 >= n {
+		return nil
+	}
+	end := i + 1 + h
+	if end > n {
+		end = n
+	}
+	out := make([]float64, 0, end-i-1)
+	for j := i + 1; j < end; j++ {
+		out = append(out, points[j].LoadKW)
+	}
+	return out
 }
 
 // backtestSampleHours 返回第 i 点代表的时长（小时），规则与 s_effect 一致：

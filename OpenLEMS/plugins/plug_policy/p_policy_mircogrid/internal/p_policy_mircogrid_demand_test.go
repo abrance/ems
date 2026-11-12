@@ -74,7 +74,7 @@ func TestSDemandLimitRuleDecide(t *testing.T) {
 
 func TestSDemandLimitRuleWithForecast(t *testing.T) {
 	base := &STouRule{ChargeRatio: 1.0, DischargeRatio: 0.5}
-	rule := &SDemandLimitRule{Base: base}
+	rule := &SDemandLimitRule{Base: base, Forecast: true}
 	const rated = 100.0
 
 	tests := []struct {
@@ -113,5 +113,49 @@ func TestSDemandLimitRuleWithForecast(t *testing.T) {
 				t.Errorf("PowerRatio = %v, want %v", got.PowerRatio, tt.wantRatio)
 			}
 		})
+	}
+}
+
+// Forecast 关闭时即便带预测序列也不能消费：保证对照算法与线上关闭预测时一致。
+func TestSDemandLimitRuleForecastOffIgnoresSeries(t *testing.T) {
+	rule := &SDemandLimitRule{
+		Base:     &STouRule{ChargeRatio: 1, DischargeRatio: 0.5},
+		Forecast: false,
+	}
+	in := SDecisionInput{
+		PriceType:           c_enum.EPriceTypeFlat,
+		Soc:                 50,
+		SocMin:              10,
+		SocMax:              95,
+		GridPower:           150,
+		ForecastedGridPower: []float64{300},
+		DemandTarget:        200,
+		RatedPowerKW:        100,
+	}
+	if got := rule.Decide(in); got.Action != EActionIdle {
+		t.Errorf("Forecast=false 时应忽略预测，Action = %v, want 待机", got.Action)
+	}
+
+	rule.Forecast = true
+	if got := rule.Decide(in); got.Action != EActionDischarge {
+		t.Errorf("Forecast=true 时应提前削峰，Action = %v, want 放电", got.Action)
+	}
+}
+
+// UsesForecast 与 Forecast 字段、Name 后缀三者一致。
+func TestDemandLimitRuleForecastWiring(t *testing.T) {
+	base := &STouRule{}
+	for _, forecast := range []bool{false, true} {
+		rule := &SDemandLimitRule{Base: base, Forecast: forecast}
+		if rule.UsesForecast() != forecast {
+			t.Errorf("Forecast=%v 时 UsesForecast()=%v", forecast, rule.UsesForecast())
+		}
+		want := "tou-rule+demand"
+		if forecast {
+			want = "tou-rule+demand+forecast"
+		}
+		if got := rule.Name(); got != want {
+			t.Errorf("Name() = %q, want %q", got, want)
+		}
 	}
 }

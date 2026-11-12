@@ -159,11 +159,14 @@ func (r *SDemandLimitRule) Decide(in SDecisionInput) SDecision {
 		return base
 	}
 
-	// 考虑近期预测，以当前与预测的峰值作为削峰依据（提前削峰）
+	// 考虑近期预测，以当前与预测的峰值作为削峰依据（提前削峰）。
+	// Forecast 关闭时不读预测：预测通道可能仍在刷新，不能让对照路径悄悄消费它。
 	peak := in.GridPower
-	for _, p := range in.ForecastedGridPower {
-		if p > peak {
-			peak = p
+	if r.Forecast {
+		for _, p := range in.ForecastedGridPower {
+			if p > peak {
+				peak = p
+			}
 		}
 	}
 	need := peak - in.DemandTarget // 需削减的关口功率 kW

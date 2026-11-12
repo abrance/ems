@@ -193,7 +193,8 @@ func (s *sPolicyMircogrid) newDecider() IDecisionMaker {
 		DischargeRatio: s.config.DischargePowerRatio,
 	}
 	if s.config.EnableDemandControl {
-		d = &SDemandLimitRule{Base: d}
+		// 预测开关跟随 EnableLoadForecast：关掉预测即退回纯实时响应，行为与改动前一致。
+		d = &SDemandLimitRule{Base: d, Forecast: s.config.EnableLoadForecast}
 	}
 	return d
 }
@@ -212,15 +213,34 @@ func (s *sPolicyMircogrid) forecastedGridPower(ctx context.Context) []float64 {
 		return s.forecastPowers
 	}
 
-	item, err := s_forecast.ForecastLoad(ctx, s.forecastClient, s.config.GridDeviceId, 0, s.config.ForecastHorizon, []float64{0.5})
+	item, err := s_forecast.ForecastLoad(ctx, s.forecastClient, s.config.GridDeviceId, 0, s.config.ForecastHorizon, []float64{0.5, demandQuantile})
 	if err != nil {
 		c_log.Warningf(ctx, "负荷预测失败，退回实时需量控制: %v", err)
 		return s.forecastPowers
 	}
-	s.forecastPowers = item.Point
+	// 需量控制取上分位（q0.9）而非点预测：点预测≈中位数，用它卡上限会系统性偏乐观。
+	// 服务端未返回该分位时回退点预测，不能让整条链路因为缺分位而停。
+	s.forecastPowers = pickQuantile(item, demandQuantileKey)
 	s.forecastAt = time.Now()
-	c_log.Debugf(ctx, "负荷预测已更新，未来 %d 点: %v", len(item.Point), item.Point)
+	c_log.Debugf(ctx, "负荷预测已更新，未来 %d 点: %v", len(s.forecastPowers), s.forecastPowers)
 	return s.forecastPowers
+}
+
+// demandQuantile / demandQuantileKey 需量控制使用的上分位。
+const (
+	demandQuantile    = 0.9
+	demandQuantileKey = "0.9"
+)
+
+// pickQuantile 优先取指定分位序列，取不到（或长度不一致）时回退点预测。
+func pickQuantile(item *s_forecast.SForecastItem, key string) []float64 {
+	if item == nil {
+		return nil
+	}
+	if q, ok := item.Quantiles[key]; ok && len(q) > 0 {
+		return q
+	}
+	return item.Point
 }
 
 // readGridPower 读取关口功率（kW，正=从电网取电）。

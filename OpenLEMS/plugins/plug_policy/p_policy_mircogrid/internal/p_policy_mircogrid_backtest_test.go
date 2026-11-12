@@ -141,6 +141,92 @@ func TestBacktestDemandAlgorithm(t *testing.T) {
 	assertClose(t, "需量节省", demand.Savings.DemandSaving, 800)
 }
 
+// 峰值前置的一天：0~39 平段 60kW，40~43 尖峰 100kW，之后回落 60kW。
+// 用于区分「等到峰值到来才响应」与「提前削峰」。
+func makeRampDay(n int) []SBacktestPoint {
+	points := make([]SBacktestPoint, n)
+	for i := range points {
+		load := 60.0
+		if i >= 40 && i < 44 {
+			load = 100
+		}
+		points[i] = SBacktestPoint{
+			Timestamp: int64(i+1) * btStepMs,
+			LoadKW:    load,
+			Price:     0.7,
+			PriceType: c_enum.EPriceTypeFlat,
+		}
+	}
+	return points
+}
+
+// ForecastHorizon 未设置时不追加预测算法，现有算法数量与行为不变。
+func TestBacktestForecastAlgoGatedByHorizon(t *testing.T) {
+	cfg := SBacktestConfig{Battery: cleanBattery(), DemandTarget: 80, DemandPrice: 40}
+	if got := len(BacktestAlgorithms(makeRampDay(96), cfg)); got != 3 {
+		t.Fatalf("ForecastHorizon=0 时算法数 = %d, want 3", got)
+	}
+
+	cfg.ForecastHorizon = 4
+	results := BacktestAlgorithms(makeRampDay(96), cfg)
+	if len(results) != 4 {
+		t.Fatalf("ForecastHorizon=4 时算法数 = %d, want 4", len(results))
+	}
+	if results[3].Algorithm != "tou-rule+demand+forecast" {
+		t.Errorf("第四个算法 = %q, want tou-rule+demand+forecast", results[3].Algorithm)
+	}
+	// 前三路名字与顺序不得改变（看板/历史报告依赖）
+	want := []string{"idle", "tou-rule", "tou-rule+demand"}
+	for i, w := range want {
+		if results[i].Algorithm != w {
+			t.Errorf("results[%d].Algorithm = %q, want %q", i, results[i].Algorithm, w)
+		}
+	}
+}
+
+// 预测可见时应比纯实时响应更早开始削峰：同样的需量目标下实际最大需量不得更高。
+func TestBacktestForecastShavesNoLater(t *testing.T) {
+	bat := cleanBattery()
+	bat.Soc0Ratio = 0.5 // 起始 SOC 在区间中间，否则下限保护会拦住所有放电
+	points := makeRampDay(96)
+	results := BacktestAlgorithms(points, SBacktestConfig{
+		Battery:         bat,
+		DemandTarget:    80,
+		DemandPrice:     40,
+		ForecastHorizon: 4,
+	})
+	realtime, forecast := results[2], results[3]
+	if forecast.Savings.ActualMaxDemand > realtime.Savings.ActualMaxDemand+0.5 {
+		t.Errorf("预测型最大需量 %.2f 高于纯实时 %.2f", forecast.Savings.ActualMaxDemand, realtime.Savings.ActualMaxDemand)
+	}
+	if forecast.Savings.ActualMaxDemand > 80+0.5 {
+		t.Errorf("预测型未压到目标 80 以内，got %.2f", forecast.Savings.ActualMaxDemand)
+	}
+}
+
+// 显式给 Forecast 序列时按它走；第 i 点缺数据则只看实时（不能偷偷用完美预测）。
+func TestBacktestForecastUsesProvidedSeries(t *testing.T) {
+	points := makeRampDay(96)
+	// 全零预测：等价于「预测完全看不到峰值」，结果应与纯实时一致
+	zero := make([][]float64, len(points))
+	for i := range zero {
+		zero[i] = []float64{0, 0, 0, 0}
+	}
+	bat := cleanBattery()
+	bat.Soc0Ratio = 0.5
+	results := BacktestAlgorithms(points, SBacktestConfig{
+		Battery:         bat,
+		DemandTarget:    80,
+		DemandPrice:     40,
+		ForecastHorizon: 4,
+		Forecast:        zero,
+	})
+	realtime, forecast := results[2], results[3]
+	if math.Abs(forecast.Savings.ActualMaxDemand-realtime.Savings.ActualMaxDemand) > 0.5 {
+		t.Errorf("零预测应退化为纯实时，需量 %.2f vs %.2f", forecast.Savings.ActualMaxDemand, realtime.Savings.ActualMaxDemand)
+	}
+}
+
 func TestBacktestSampleHoursMatchesSEffect(t *testing.T) {
 	points := makeTouDay(4)
 	// 相邻差为 0.25h；末点沿用前一间隔
