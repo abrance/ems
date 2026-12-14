@@ -249,6 +249,42 @@ const FAKE_BACKTEST = {
   ],
 }
 
+const FAKE_ALGO_REVIEW = {
+  market: 'ahead',
+  unit: '元/MWh',
+  from: '2026-11-15',
+  to: '2026-12-14',
+  algos: ['timesfm', 'gbm', 'lear', 'fusion'],
+  summary: [
+    { algo: 'timesfm', label: 'TimesFM', days: 30, pairs: 720, mae: 40, rmse: 55, mape: 9.5, mapeExcluded: 3, bias: 1.2, coverage: 82 },
+    { algo: 'gbm', label: 'GBM', days: 30, pairs: 720, mae: 35, rmse: 50, mape: 8.2, mapeExcluded: 3, bias: -0.5, coverage: 80 },
+    { algo: 'lear', label: 'LEAR', days: 30, pairs: 720, mae: 35, rmse: 48, mape: 8.1, mapeExcluded: 3, bias: 0.3, coverage: 79 },
+    { algo: 'fusion', label: '融合', days: 0, pairs: 0, mae: 0, rmse: 0, mape: 0, mapeExcluded: 0, bias: 0, coverage: null },
+  ],
+  daily: [
+    { algo: 'timesfm', date: '2026-12-13', pairs: 24, mae: 41, mape: 10, mapeExcluded: 0, coverage: 80 },
+    { algo: 'timesfm', date: '2026-12-14', pairs: 24, mae: 39, mape: 9, mapeExcluded: 0, coverage: 83 },
+    { algo: 'gbm', date: '2026-12-13', pairs: 24, mae: 36, mape: 8, mapeExcluded: 0, coverage: 79 },
+    { algo: 'gbm', date: '2026-12-14', pairs: 24, mae: 34, mape: 8, mapeExcluded: 0, coverage: 81 },
+    { algo: 'lear', date: '2026-12-13', pairs: 24, mae: 35, mape: 8, mapeExcluded: 0, coverage: 78 },
+    { algo: 'lear', date: '2026-12-14', pairs: 24, mae: 35, mape: 8, mapeExcluded: 0, coverage: 80 },
+  ],
+  hourly: [
+    { algo: 'timesfm', hour: 0, pairs: 30, mae: 20, mape: 5 },
+    { algo: 'gbm', hour: 0, pairs: 30, mae: 18, mape: 4 },
+    { algo: 'lear', hour: 0, pairs: 30, mae: 19, mape: 4 },
+  ],
+  detail: [
+    { algo: 'timesfm', hour: 0, targetTime: '2026-12-14 00:00', predicted: 380, actual: 390, q10: 360, q50: 380, q90: 400 },
+    { algo: 'gbm', hour: 0, targetTime: '2026-12-14 00:00', predicted: 385, actual: 390, q10: 0, q50: 0, q90: 0 },
+    { algo: 'lear', hour: 0, targetTime: '2026-12-14 00:00', predicted: 388, actual: 390, q10: 370, q50: 388, q90: 405 },
+  ],
+  dropped: { noActual: 12, backfilled: 4, incompleteDay: 2 },
+  dataAsOf: '2026-12-10',
+  lagDays: 4,
+  truthSource: '官网主页 24 点分时',
+}
+
 const FAKE_PRICES = [
   {
     id: 3,
@@ -1032,6 +1068,8 @@ let recordedNoActual = false
 let recordedGeneratedDatesOverride = null
 /** 留痕 dataAsOf 覆盖：服务端下发的最新实际值日（= gd_spot_metric 的 max(report_date)） */
 let recordedDataAsOfOverride = null
+/** 算法回测运行结果：测试里按需改成部分成功 / 零写入，验证状态分类与异常折叠 */
+let algoRunResult = { days: 1, written: { ahead: 24 }, skipped: [] }
 globalThis.fetch = async (url, init) => {
   requests.push({
     url: String(url),
@@ -1365,6 +1403,12 @@ globalThis.fetch = async (url, init) => {
   }
   if (u.includes('/api/effect/backtest')) {
     return json({ backtest: FAKE_BACKTEST })
+  }
+  if (u.includes('/api/forecast/algo-review/run')) {
+    return json(algoRunResult)
+  }
+  if (u.includes('/api/forecast/algo-review')) {
+    return json(FAKE_ALGO_REVIEW)
   }
   const body = u.includes('/api/gd-metric')
     ? {
@@ -3751,6 +3795,107 @@ await clickTo('分析预测', '长周期电价预测')
   const hSel = [...doc.querySelectorAll('.toolbar .field select')][1]
   const opts = [...hSel.options].map((o) => o.textContent.trim()).join('/')
   check(opts === '7 日/14 日/21 日', '日均只给 7/14/21 日', opts)
+}
+
+console.log('\n== 算法回测页 ==')
+await clickTo('分析预测', '算法回测')
+{
+  const bodyHas = (t) => (doc.body.textContent ?? '').includes(t)
+  await waitFor(() => bodyHas('算法对比'))
+  const algoBtns = () => [...doc.querySelectorAll('.radio-group.algos button')]
+  const summaryRows = () => [...doc.querySelectorAll('table.summary tbody tr')]
+  const rowByAlgo = (name) => summaryRows().find((r) => (r.querySelector('td')?.textContent ?? '').includes(name))
+
+  check(
+    algoBtns().map((b) => b.textContent.trim()).join('/') === 'TimesFM/GBM/LEAR/融合',
+    '四种算法都有开关（含 LEAR）',
+    algoBtns().map((b) => b.textContent.trim()).join('/'),
+  )
+  check(summaryRows().length === 4, `对比表 4 行（实际 ${summaryRows().length}）`)
+  check(doc.querySelectorAll('.tag.best').length === 2, '并列最低 MAE 都打标')
+  check((rowByAlgo('融合')?.textContent ?? '').includes('无留痕'), '融合无留痕时仍列出并标注')
+  check((doc.querySelector('.fresh')?.textContent ?? '').includes('滞后 4 天'), '新鲜度显示滞后天数')
+  check((doc.querySelector('.fresh')?.className ?? '').includes('lag'), '滞后 4 天归为 lag 状态')
+
+  // 取消 LEAR：对比表与最低 MAE 同步收窄
+  algoBtns().find((b) => b.textContent.trim() === 'LEAR').click()
+  await tick()
+  check(!rowByAlgo('LEAR'), '取消 LEAR 后对比表同步排除')
+  check(doc.querySelectorAll('.tag.best').length === 1, '最低 MAE 只在可见算法中比较')
+
+  const dateInputs = () => [...doc.querySelectorAll('.toolbar .field input[type=date]')].slice(0, 2)
+  const setDate = (el, v) => {
+    el.value = v
+    el.dispatchEvent(new window.Event('input', { bubbles: true }))
+  }
+  const shToday = () => {
+    const d = new Date(Date.now() + 8 * 3600_000)
+    return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(d.getUTCDate()).padStart(2, '0')}`
+  }
+  const addDays = (iso, n) => {
+    const [y, m, d] = iso.split('-').map(Number)
+    const dt = new Date(Date.UTC(y, m - 1, d + n))
+    return `${dt.getUTCFullYear()}-${String(dt.getUTCMonth() + 1).padStart(2, '0')}-${String(dt.getUTCDate()).padStart(2, '0')}`
+  }
+  const runBtn = () => [...doc.querySelectorAll('button')].find((b) => b.textContent.trim() === '运行预测')
+  const runPosts = () => requests.filter((r) => r.url.includes('/api/forecast/algo-review/run'))
+  const today = shToday()
+  const postBase = runPosts().length
+
+  setDate(dateInputs()[0], today)
+  setDate(dateInputs()[1], addDays(today, 1))
+  runBtn().click()
+  await waitFor(() => bodyHas('结束日期不能晚于今天'))
+  check(bodyHas('结束日期不能晚于今天'), '未来结束日被拦截')
+  check(runPosts().length === postBase, '校验失败不发 POST')
+
+  setDate(dateInputs()[0], addDays(today, -40))
+  setDate(dateInputs()[1], today)
+  runBtn().click()
+  await waitFor(() => bodyHas('最多 31 天'))
+  check(bodyHas('最多 31 天'), '超过 31 天被拦截')
+  check(runPosts().length === postBase, '超上限不发 POST')
+
+  setDate(dateInputs()[0], today)
+  setDate(dateInputs()[1], today)
+  runBtn().click()
+  await waitFor(() => !!doc.querySelector('[role=dialog]'))
+  check(bodyHas('确认生成预测留痕'), '合法区间打开确认框')
+  check(bodyHas('TimesFM、GBM、LEAR'), '确认框写明固定运行算法')
+  ;[...doc.querySelectorAll('[role=dialog] button')].find((b) => b.textContent.trim() === '取消').click()
+  await tick()
+  check(!doc.querySelector('[role=dialog]'), '取消关闭确认框')
+  check(runPosts().length === postBase, '取消不发 POST')
+
+  algoRunResult = { days: 1, written: { ahead: 24 }, skipped: [] }
+  runBtn().click()
+  await waitFor(() => !!doc.querySelector('[role=dialog]'))
+  ;[...doc.querySelectorAll('[role=dialog] button')].find((b) => b.textContent.trim() === '确认运行').click()
+  await waitFor(() => runPosts().length === postBase + 1)
+  const post = runPosts().pop()
+  check(post.body.from === today && post.body.to === today, 'POST 使用确认时的快照', JSON.stringify(post.body))
+  await waitFor(() => bodyHas('已处理 1 个目标日，写入 24 行留痕'))
+  check(bodyHas('已处理 1 个目标日，写入 24 行留痕'), '全部成功归为 success 文案')
+  await waitFor(() => !bodyHas('计算中…'))
+
+  algoRunResult = {
+    days: 2,
+    written: { ahead: 0 },
+    skipped: Array.from({ length: 10 }, (_, i) => `目标日 ${i} 异常`),
+  }
+  setDate(dateInputs()[0], addDays(today, -1))
+  setDate(dateInputs()[1], today)
+  runBtn().click()
+  await waitFor(() => !!doc.querySelector('[role=dialog]'))
+  ;[...doc.querySelectorAll('[role=dialog] button')].find((b) => b.textContent.trim() === '确认运行').click()
+  await waitFor(() => bodyHas('未写入留痕'))
+  check(bodyHas('未写入留痕'), '零写入归为 warning 文案')
+  check(doc.querySelectorAll('.run-skip li').length === 8, '异常默认展示 8 条')
+  const expand = [...doc.querySelectorAll('button')].find((b) => b.textContent.includes('展开其余 2 条'))
+  check(!!expand, '有展开其余异常的入口')
+  expand?.click()
+  await tick()
+  check(doc.querySelectorAll('.run-skip li').length === 10, '展开后展示全部异常')
 }
 
 console.log('\n== 市场出清页 ==')
